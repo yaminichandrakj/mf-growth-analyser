@@ -4,6 +4,7 @@ import datetime
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -457,7 +458,7 @@ def fetch_news(query: str, limit: int = 6) -> list[dict]:
 # Page setup
 # =============================================================================
 
-st.set_page_config(page_title="Mutual Funds Growth Analyser", layout="wide")
+st.set_page_config(page_title="Mutual Funds Growth Analyser", page_icon=str(Path(__file__).parent / "icon.png"), layout="wide")
 
 st.markdown(
     """
