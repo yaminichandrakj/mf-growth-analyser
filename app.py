@@ -22,9 +22,15 @@ BENCHMARKS = {
     "Nifty 50": "^NSEI",
     "BSE Sensex": "^BSESN",
     "Nifty 500": "^CRSLDX",
-    "Nifty Midcap 100": "NIFTY_MIDCAP_100.NS",
+    # Yahoo has no history for the Midcap 100, only today's value.
+    "Nifty Midcap 150": "NIFTYMIDCAP150.NS",
 }
 EXCLUDE_WORDS = ["CLOSED", "MATURED", "SUSPENDED", "IDCW", "DIVIDEND"]
+# Other ways the feed's Option column describes a payout (IDCW) option.
+EXCLUDE_OPTIONS = ["INCOME DISTRIBUTION", "PAYOUT", "REINVEST", "RE-INVEST"]
+ACTIVE_NAV_DAYS = 45  # a scheme with no NAV for this long has been wound up
+# One-year windows run a day or a holiday weekend short of 365.25 days.
+MIN_ANNUALISE_DAYS = 360
 PERIODS = ["1M", "6M", "YTD", "1Y", "3Y", "5Y", "10Y", "Max", "Custom"]
 PERIOD_OFFSETS = {
     "1M": pd.DateOffset(months=1),
@@ -138,6 +144,8 @@ def styled_table(df: pd.DataFrame, formats: dict, signed: list[str],
 def short_name(name: str, max_len: int = 38) -> str:
     """Concise label for legends and cards; keeps Direct/Regular visible."""
     q = name.upper()
+    code = re.search(r"\s*\[(\d+)\]$", q)  # tells same-named schemes apart
+    q = re.sub(r"\s*\[\d+\]$", "", q)
     q = re.sub(r"\(FORMERLY KNOWN AS[^)]*\)", "", q)
     q = re.sub(r"INCOME DISTRIBUTION CUM CAPITAL WITHDRAWAL OPTION.*", "", q)
     q = re.sub(r"\(PAYOUT\s*&?\s*REINVESTMENT\)", "", q)
@@ -155,6 +163,8 @@ def short_name(name: str, max_len: int = 38) -> str:
     m = re.search(r"\s*\((D|R)\)", q)
     plan = {"D": " (Direct)", "R": " (Regular)"}[m.group(1)] if m else ""
     q = re.sub(r"\s*\((D|R)\)", "", q).strip(" -")
+    if code:
+        plan += f" #{code.group(1)}"
     limit = max_len - len(plan)
     if len(q) > limit:
         q = q[:limit].rstrip(" -") + "…"
@@ -172,13 +182,44 @@ def short_name(name: str, max_len: int = 38) -> str:
 def fetch_active_funds() -> dict:
     res = requests.get("https://www.amfiindia.com/spages/NAVAll.txt", timeout=20)
     res.raise_for_status()
-    funds = {}
-    for line in res.text.splitlines():
-        parts = line.split(";")
-        if len(parts) >= 6 and parts[0].strip().isdigit():
-            name = parts[3].strip().upper()
-            if name and not any(w in name for w in EXCLUDE_WORDS):
-                funds[name] = parts[0].strip()
+    return parse_fund_list(res.content.decode("utf-8", "replace"))
+
+
+def parse_fund_list(text: str) -> dict:
+    """{name: scheme code} of the running growth schemes in AMFI's NAVAll.txt.
+
+    Columns are found from the header row. AMFI used to put the plan and option
+    in the scheme name; it now has a column for each, so they are joined back on:
+    without them every plan of a fund has the same name.
+    """
+    cols = {}
+    rows = []
+    for line in text.lstrip("\ufeff").splitlines():
+        parts = [p.strip() for p in line.split(";")]
+        if parts[0].lower() == "scheme code":
+            cols = {p.lower(): i for i, p in enumerate(parts)}
+            continue
+        if not parts[0].isdigit() or len(parts) < 6:
+            continue
+
+        def cell(name, default=None):
+            i = cols.get(name, default)
+            return parts[i] if i is not None and -len(parts) <= i < len(parts) else ""
+
+        scheme, plan, option = cell("scheme name", 3), cell("plan"), cell("option")
+        name = " - ".join(x for x in (scheme, plan, option) if x).upper()
+        if not scheme or any(w in name for w in EXCLUDE_WORDS) \
+                or any(w in option.upper() for w in EXCLUDE_OPTIONS):
+            continue
+        date = pd.to_datetime(cell("date", -1), format="%d-%b-%Y", errors="coerce")
+        rows.append((name, parts[0], date))
+
+    latest = max((d for _, _, d in rows if not pd.isna(d)), default=pd.NaT)
+    if not pd.isna(latest):
+        oldest = latest - pd.Timedelta(days=ACTIVE_NAV_DAYS)
+        rows = [r for r in rows if pd.isna(r[2]) or r[2] >= oldest]
+    count = Counter(name for name, _, _ in rows)
+    funds = {name if count[name] == 1 else f"{name} [{code}]": code for name, code, _ in rows}
     if not funds:
         raise ValueError("AMFI fund list was empty")
     return dict(sorted(funds.items()))
@@ -206,6 +247,8 @@ def fetch_index_history(ticker: str, start: str = "2000-01-01") -> pd.DataFrame:
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
     df = df.reset_index()[["Date", "Close"]].dropna()
+    if len(df) < 2:
+        raise ValueError(f"No history for {ticker}")
     df["Date"] = pd.to_datetime(df["Date"]).dt.tz_localize(None).dt.normalize()
     return df.rename(columns={"Close": "Index"}).sort_values("Date").reset_index(drop=True)
 
@@ -334,7 +377,7 @@ def summarise(sim: dict, dates: pd.Series) -> dict:
         "gain": value - invested,
         "abs_ret": (value / invested - 1) * 100 if invested > 0 else np.nan,
         # Annualising sub-one-year returns is misleading (AMFI convention).
-        "ann_ret": xirr(flows) if years >= 1 else np.nan,
+        "ann_ret": xirr(flows) if years * 365.25 >= MIN_ANNUALISE_DAYS else np.nan,
         "years": years,
         "start": dates.iloc[sim["first"]],
     }
@@ -645,15 +688,15 @@ if not funds:
 
 summary = {a: summarise(sims[a], dates) for a in assets}
 
-# Outperformance is measured against the benchmark over the fund's own
-# window (same start date, same instalments), so a fund launched mid-period
-# is not compared with a longer benchmark history.
+# Outperformance is measured over the window both the fund and the benchmark
+# cover (same start date, same instalments), so neither a fund launched
+# mid-period nor a benchmark with a short history is compared with a longer one.
 for f in funds:
-    bm = summary.get("Index")
+    fund, bm = summary[f], summary.get("Index")
     if bm is not None and sims[f]["first"] != sims["Index"]["first"]:
-        bm_sim = run("Index", sims[f]["first"])
-        bm = summarise(bm_sim, dates) if bm_sim is not None else None
-    summary[f]["vs_bm"] = (summary[f]["ann_ret"] - bm["ann_ret"]
+        start = max(sims[f]["first"], sims["Index"]["first"])
+        fund, bm = (summarise(run(a, start), dates) for a in (f, "Index"))
+    summary[f]["vs_bm"] = (fund["ann_ret"] - bm["ann_ret"]
                            if bm is not None else np.nan)
 
 late_starters = [f for f in funds if summary[f]["start"] > start_dt + pd.Timedelta(days=7)]
@@ -748,8 +791,8 @@ with tab_perf:
     )
     st.caption(
         f"{ret_col} is shown only for periods of a year or more. "
-        f"“vs {benchmark_name}” compares annualised returns over each fund's own "
-        "investment window. The benchmark is a price index (dividends excluded), "
+        f"“vs {benchmark_name}” compares annualised returns over the window "
+        "that both the fund and the benchmark cover. The benchmark is a price index (dividends excluded), "
         "so it slightly understates the index's total return."
     )
 

@@ -27,7 +27,7 @@ The look of the app (colours, font, corner radius) is set in `.streamlit/config.
 
 | Data | Source | Cache |
 |---|---|---|
-| Fund list and scheme codes | AMFI `NAVAll.txt` (names containing CLOSED, MATURED, SUSPENDED, IDCW or DIVIDEND are dropped) | 24 h |
+| Fund list and scheme codes | AMFI `NAVAll.txt` (scheme, plan and option columns are joined into one name; payout/IDCW options, and schemes that are closed, matured, suspended or have had no NAV for 45 days, are dropped) | 24 h |
 | Daily NAV history | `api.mfapi.in/mf/{code}` | 1 h |
 | Benchmark index | Yahoo Finance via `yfinance` | 1 h |
 | News | NewsAPI if a key is configured, otherwise Google News RSS | 1 h |
@@ -37,7 +37,7 @@ The look of the app (colours, font, corner radius) is set in `.streamlit/config.
 | Nifty 50 | `^NSEI` |
 | BSE Sensex | `^BSESN` |
 | Nifty 500 | `^CRSLDX` |
-| Nifty Midcap 100 | `NIFTY_MIDCAP_100.NS` |
+| Nifty Midcap 150 | `NIFTYMIDCAP150.NS` (history from 2019) |
 
 A failed download is not cached, so the next rerun tries again.
 
@@ -58,7 +58,7 @@ Fund and index prices are merged on date, and missing days are forward-filled. N
 |---|---|
 | Absolute return | `(value − invested) / invested` |
 | XIRR (SIP) / CAGR (lumpsum) | Money-weighted annualised return, solved from the actual dated cash flows. For a lumpsum this equals CAGR. Shown only for periods of a year or more, following AMFI convention. |
-| vs benchmark | Fund XIRR/CAGR minus the benchmark's, with the benchmark simulated over the **fund's own window** (same start date, same instalments). |
+| vs benchmark | Fund XIRR/CAGR minus the benchmark's, both simulated over the window that **the fund and the benchmark both cover** (same start date, same instalments). |
 
 ### Post-tax, inflation-adjusted mode
 
